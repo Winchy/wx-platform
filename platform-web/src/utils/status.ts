@@ -9,6 +9,7 @@ export interface StatusMeta {
 
 export type StatusKind =
   | 'authState'
+  | 'tenantStatus'
   | 'platformState'
   | 'releaseStatus'
   | 'auditStatus'
@@ -28,6 +29,12 @@ const authStateMap: Record<string, StatusMeta> = {
   REVOKED: { label: '已取消授权', type: 'danger' },
   CANCELED: { label: '已取消授权', type: 'danger' },
   FAILED: { label: '授权失败', type: 'danger' }
+}
+
+const tenantStatusMap: Record<string, StatusMeta> = {
+  NONE: { label: '未开通', type: 'info' },
+  ACTIVATED: { label: '已开通', type: 'success' },
+  FAILED: { label: '开通失败', type: 'danger' }
 }
 
 const platformStateMap: Record<string, StatusMeta> = {
@@ -78,6 +85,7 @@ const verifyTypeMap: Record<string, StatusMeta> = {
 
 const maps: Record<StatusKind, Record<string, StatusMeta>> = {
   authState: authStateMap,
+  tenantStatus: tenantStatusMap,
   platformState: platformStateMap,
   releaseStatus: releaseStatusMap,
   auditStatus: auditStatusMap,
@@ -88,6 +96,7 @@ const maps: Record<StatusKind, Record<string, StatusMeta>> = {
 
 const fallbackLabel: Record<StatusKind, string> = {
   authState: '未知状态',
+  tenantStatus: '开通状态未知',
   platformState: '状态未知',
   releaseStatus: '未知状态',
   auditStatus: '未知审核状态',
@@ -136,6 +145,13 @@ export const authStateOptions: Array<{ value: string; label: string }> = [
   { value: 'UNAUTHORIZED', label: '未授权' },
   { value: 'EXPIRED', label: '授权已过期' },
   { value: 'REVOKED', label: '已取消授权' }
+]
+
+export const tenantStatusOptions: Array<{ value: string; label: string }> = [
+  { value: '', label: '全部后台状态' },
+  { value: 'NONE', label: '未开通' },
+  { value: 'ACTIVATED', label: '已开通' },
+  { value: 'FAILED', label: '开通失败' }
 ]
 
 export const infoTypeOptions: Array<{ value: string; label: string }> = [

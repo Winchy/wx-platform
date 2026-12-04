@@ -68,6 +68,12 @@ services:
       PLATFORM_SMS_ENDPOINT: ${PLATFORM_SMS_ENDPOINT:-https://dysmsapi.aliyuncs.com/}
       PLATFORM_SMS_REGION: ${PLATFORM_SMS_REGION:-cn-hangzhou}
       PLATFORM_SMS_TEMPLATE_PARAM_KEY: ${PLATFORM_SMS_TEMPLATE_PARAM_KEY:-code}
+      # 协会应用后端（小程序「激活」按钮的调用目标）。漏掉这几行就是「本地好好的，线上一律报缺少配置」。
+      # BASE_URL 必须 https 或与 api 容器同网段可达的内网地址；SECRET 要与租户应用的 PLATFORM_APP_SECRET 逐字一致。
+      PLATFORM_APP_SERVER_ENABLED: ${PLATFORM_APP_SERVER_ENABLED:-false}
+      PLATFORM_APP_SERVER_BASE_URL: ${PLATFORM_APP_SERVER_BASE_URL:-}
+      PLATFORM_APP_SERVER_SECRET: ${PLATFORM_APP_SERVER_SECRET:-}
+      PLATFORM_APP_SERVER_KEY_ID: ${PLATFORM_APP_SERVER_KEY_ID:-platform}
       TZ: Asia/Shanghai
 
   # TLS 由宿主机上已有的 nginx 终止，这里只把 web 暴露到本机回环地址，

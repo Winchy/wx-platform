@@ -260,6 +260,16 @@ export function describeErrorDetail(error: unknown): string {
 }
 
 /**
+ * 取信封里的业务 code。
+ * HTTP 4xx 时 ApiError.code 是 HTTP 状态码，后端业务 code 只在 payload 里（后端把非 401/403/404
+ * 的业务码统一落在 HTTP 400 上），界面要区分「用户名已存在（409）」这类可恢复错误只能读这里。
+ */
+export function envelopeErrorCode(error: unknown): number | undefined {
+  if (!(error instanceof ApiError)) return undefined
+  return (error.payload as ApiEnvelope<unknown> | undefined)?.code
+}
+
+/**
  * 命中验证码发送冷却时返回剩余秒数，否则返回 null。
  * 业务码 429 只在响应包装里（HTTP 仍是 400），所以判 err.code 是没用的，得看 payload.code。
  */

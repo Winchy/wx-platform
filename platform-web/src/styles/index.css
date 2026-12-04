@@ -197,3 +197,12 @@ pre.code-block {
 .el-form-item__label {
   font-weight: 500;
 }
+
+/* 状态列的悬浮说明：开通失败原因最长 255 字，不限宽的气泡会拉成一整条横幅。
+   popper 挂在 body 上，组件里的 scoped 样式够不到，只能放全局。 */
+.el-popper.app-tip-popper {
+  max-width: 320px;
+  line-height: 1.6;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}

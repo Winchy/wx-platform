@@ -29,6 +29,13 @@ public class Authorizer {
     private Integer serviceType;
     /** 小程序注册方式（api_get_authorizer_info）：0 普通方式注册，非 0 才是通过 API 注册。 */
     private Integer registerType;
+    /** 以下 5 列是「管理后台开通」在平台侧的投影，真正的租户数据在应用后端库里。 */
+    private Long tenantId;
+    private String tenantCode;
+    /** NONE 未开通 / ACTIVATED 已开通 / FAILED 上次失败。与 auth_state 是两回事，故不叫 status。 */
+    private String tenantStatus;
+    private LocalDateTime activatedAt;
+    private String activateError;
     private String funcInfoJson;
     private String refreshTokenEnc;
     private LocalDateTime tokenExpiredAt;

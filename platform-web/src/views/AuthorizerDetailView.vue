@@ -2,10 +2,10 @@
 import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { ArrowLeft, Key, Promotion, Refresh } from '@element-plus/icons-vue'
+import { ArrowLeft, CircleCheck, Key, Promotion, Refresh, Unlock } from '@element-plus/icons-vue'
 
 import { getAuthorizer, refreshAuthorizerInfo, revokeAuthorizer, type AuthorizerItem } from '@/api/authorizer'
-import { PageHeader, StatusTag } from '@/components'
+import { ActivateTenantDialog, PageHeader, ResetAdminPasswordDialog, StatusTag } from '@/components'
 import { displayValue, formatDateTime, formatRelativeTime } from '@/utils/format'
 import { describeError } from '@/utils/request'
 
@@ -28,8 +28,12 @@ const detail = ref<AuthorizerItem | null>(null)
 const activeTab = ref<string>(typeof route.query.tab === 'string' ? route.query.tab : 'basic')
 const refreshing = ref(false)
 const revoking = ref(false)
+const activateVisible = ref(false)
+const resetVisible = ref(false)
 
 const title = computed(() => detail.value?.nickName || props.appid)
+const isActivated = computed(() => detail.value?.tenantStatus === 'ACTIVATED')
+const tenantFailed = computed(() => detail.value?.tenantStatus === 'FAILED')
 
 async function load(): Promise<void> {
   loading.value = true
@@ -94,6 +98,10 @@ onMounted(load)
         <template #extra>
           <el-button text :icon="ArrowLeft" @click="router.push('/authorizers')">返回列表</el-button>
           <el-button :loading="refreshing" :icon="Refresh" @click="onRefreshInfo">刷新信息</el-button>
+          <el-button v-if="!isActivated" :icon="CircleCheck" :disabled="!detail" @click="activateVisible = true">
+            开通管理后台
+          </el-button>
+          <el-button v-else :icon="Unlock" @click="resetVisible = true">重置后台口令</el-button>
           <el-button
             type="primary"
             :icon="Promotion"
@@ -120,6 +128,9 @@ onMounted(load)
           <el-descriptions-item label="授权状态">
             <StatusTag kind="authState" :value="detail.authState" />
           </el-descriptions-item>
+          <el-descriptions-item label="管理后台">
+            <StatusTag kind="tenantStatus" :value="detail.tenantStatus" />
+          </el-descriptions-item>
           <el-descriptions-item label="线上版本">{{ displayValue(detail.releaseVersion, '未发布') }}</el-descriptions-item>
           <el-descriptions-item label="认证状态">
             <StatusTag kind="verifyType" :value="detail.verifyType" empty-text="未知" />
@@ -128,12 +139,24 @@ onMounted(load)
           <el-descriptions-item label="简称">{{ displayValue(detail.alias) }}</el-descriptions-item>
           <el-descriptions-item label="服务类型">{{ displayValue(detail.serviceType) }}</el-descriptions-item>
           <el-descriptions-item label="授权时间">{{ formatDateTime(detail.authorizedAt) }}</el-descriptions-item>
+          <el-descriptions-item label="租户标识">{{ displayValue(detail.tenantCode, '未开通') }}</el-descriptions-item>
+          <el-descriptions-item label="后台开通">{{ formatDateTime(detail.activatedAt, '未开通') }}</el-descriptions-item>
           <el-descriptions-item label="令牌到期">
             {{ formatDateTime(detail.tokenExpiredAt) }}
             <span class="muted">（{{ formatRelativeTime(detail.tokenExpiredAt) }}）</span>
           </el-descriptions-item>
         </el-descriptions>
       </section>
+
+      <el-alert
+        v-if="tenantFailed"
+        type="warning"
+        show-icon
+        :closable="false"
+        title="上次开通管理后台没有成功"
+        :description="`${detail?.activateError || '协会应用后端拒绝了这次请求'}；修正后点上面的「开通管理后台」重试即可，这个动作是幂等的。`"
+        class="mb-14"
+      />
 
       <section class="panel detail-tabs">
         <el-tabs v-model="activeTab" @tab-change="onTabChange">
@@ -160,6 +183,14 @@ onMounted(load)
           </el-tab-pane>
         </el-tabs>
       </section>
+
+      <ActivateTenantDialog
+        v-model="activateVisible"
+        :authorizer="detail"
+        @activated="load"
+        @refresh="load"
+      />
+      <ResetAdminPasswordDialog v-model="resetVisible" :authorizer="detail" @reset="load" />
     </div>
   </div>
 </template>

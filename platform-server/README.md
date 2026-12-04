@@ -28,6 +28,8 @@ cd platform-server && mvn -B spring-boot:run   # Flyway 自动建表，首次写
 改完此前签发的所有登录令牌当场失效，需要用新密码重新登录）。
 登录页有「账号密码」与「手机号验证码」两个页签；后者要先在后台右上角「手机号登录」里绑定号码，且号码能否真收到验证码
 取决于短信通道是否配好——未配时验证码只进日志不外发，见 §1-5。
+小程序列表的「激活」按钮同理默认关着（`PLATFORM_APP_SERVER_ENABLED=false`），点了只会回一句「激活功能未启用」而不会往外发请求，
+这不是坏了，配置见 §1-6。
 
 ```bash
 cd platform-web && npm ci        # Node 需 ≥20，仓库带 .nvmrc=24：nvm use
@@ -43,10 +45,11 @@ npm run build                    # vue-tsc --noEmit + vite build，产物 dist/
 cd platform-server && mvn -B test
 ```
 
-- 250 个用例不需要任何中间件：安全模式加解密闭环、MockWebServer 锁定的微信接口契约（路径/字段名/请求体/分帧方式）、
+- 284 个用例不需要任何中间件：安全模式加解密闭环、MockWebServer 锁定的微信接口契约（路径/字段名/请求体/分帧方式）、
   发布链路状态机（commit→提审→审核→发布/灰度/回退）、令牌链刷新与轮换回写、改密与登录令牌的版本作废、回调分发（含不带参数探测）、
   图片直链抓取失败分型、微信接口域名的优先级、Web 层参数绑定与错误码映射、
-  阿里云短信签名（对官方签名器的黄金向量）与 SendSms 出站契约、验证码的冷却/限额/一次一废、手机号登录与绑定的每条分支。
+  阿里云短信签名（对官方签名器的黄金向量）与 SendSms 出站契约、验证码的冷却/限额/一次一废、手机号登录与绑定的每条分支、
+  协会应用后端的 HMAC 出站签名（对同一组黄金向量）与开通/重置口令的本地前置校验、状态回写与错误码再映射。
 - 20 个 `PlatformEndToEndTest` 只在 3306 与 6379 都能连上时才执行（`@EnabledIf("infrastructureReady")`）。
   它们用随机库名 `wxplat_e2e_*` + Redis db9，跑完 drop，不污染开发数据；微信侧由 MockWebServer 桩出来，
   不需要真实凭据、也不需要公网域名。没起容器时这些用例显示 skipped，不是失败。
@@ -247,6 +250,64 @@ HTTP 4xx 时响应体通常仍是同一份 JSON，`AliyunSmsSender` 按 `Code` �
   占用时回 `409 该手机号已绑定其他账号`；解绑必须带密码，手机丢了的人还能用密码关掉这条路。
 - 绑定/解绑**不改** `pwd_ver`（改密才改），所以手机号登录与密码登录共享同一套令牌作废语义。
 
+### 6) 协会应用后端（租户开通）配置步骤
+
+「小程序列表 → 管理后台 → 激活」这条链路会调 `application/server`（协会应用后端）建 `tenant` 与第一个 `admin_user`。
+本平台侧只做签名与发送，配置全在环境变量里，与短信同理**不落库、不做界面编辑**：
+密钥一旦进了数据库，「谁能给任意协会铸造一个 ADMIN 账号」就变成了「谁能读到那一行」。
+
+| 变量 | yml 键 | 默认 | 说明 |
+| --- | --- | --- | --- |
+| `PLATFORM_APP_SERVER_ENABLED` | `platform.app-server.enabled` | `false` | 关闭时点「激活」直接报错且**一个请求都不发**（`TenantAppClient.endpoint()` 在拼 URI 之前先拦） |
+| `PLATFORM_APP_SERVER_BASE_URL` | `platform.app-server.base-url` | 空 | 协会应用后端地址，末尾多写的 `/` 会被去掉 |
+| `PLATFORM_APP_SERVER_SECRET` | `platform.app-server.secret` | 空 | 必须与租户端 `PLATFORM_APP_SECRET`（`app.platform.secret`）**逐字一致**。留空 = 一律拒绝调用（fail-closed），不是「不签名」。生成：`openssl rand -hex 32` |
+| `PLATFORM_APP_SERVER_KEY_ID` | `platform.app-server.key-id` | `platform` | 密钥槽位名，需与租户端 `app.platform.key-id` 相同；轮换窗口里两端日志靠它指认是哪把钥匙 |
+| — | `platform.app-server.connect-timeout` | `PT3S` | 建连超时 |
+| — | `platform.app-server.read-timeout` | `PT15S` | 对端要跑一次 BCrypt（约 60ms）加两次 insert，给 15 秒；不要沿用微信通道那个 30 秒 |
+
+签名契约（canonical string、黄金向量、请求体字段、失败码表）以 `application/server/README.md`
+的「平台方接口（`/api/platform/**`）」一节为准，两端各有一份测试钉住同一组值：本平台 `AppServerSignatureGoldenVectorTest`、
+租户端 `PlatformSignatureVerifierTest`——这是防两端实现漂移的唯一硬保障，改算法必须同时改两处。
+
+**初始口令这一跳是明文**（租户端自己 BCrypt 落库，本平台不落任何口令列），所以 `endpoint()` 带一条守卫：
+`base-url` 既不是 `https` 又不是内网字面量（`127.` / `10.` / `172.16-31.` / `192.168.`）时直接拒绝调用，口令不会发出去。
+守卫只比字面量、不做 DNS：「这个域名解析到内网还是公网」由运维保证，本站拦不住用公网域名指向内网 IP 的写法。
+
+**配错了会看到什么**（开通失败都会同时写 `wechat_authorizer.tenant_status='FAILED'` 与 `activate_error`，列表页把 `activate_error` 悬停显示）
+
+| 界面 `message` 的开头 | 原因与处置 |
+| --- | --- |
+| `激活功能未启用：platform.app-server.enabled=false` | 开关没开。`PLATFORM_APP_SERVER_ENABLED=true` 后重启（`deploy/docker-compose.yml` 已把四个变量透传进 `api` 容器，漏那几行就是「本地好好的、线上一律报缺少配置」） |
+| `缺少配置：platform.app-server.base-url` | 地址没填 |
+| `缺少配置：platform.app-server.secret（…必须与租户端 app.platform.secret 逐字一致）` | 密钥没填 |
+| `platform.app-server.base-url 走的是非加密连接且主机不是内网地址` | 公网 http。改 https，或改成与本平台同 VPC 的 RFC1918 地址 |
+| `协会应用后端不接受平台签名（多半是 PLATFORM_APP_SERVER_SECRET 与对方 app.platform.secret 不一致，或两台服务器时钟相差超过 5 分钟）` | 信封 `502`（**不是 401**，见 §5）。两端密钥不一致或对端时间窗超了，先 `date -u` 比两台机器的时钟 |
+| `该用户名已存在` | 信封 `409`：租户端所有协会共用一张 `admin_user`，换个用户名再点，绝不能默认 `admin`（种子已占） |
+| `该 AppID 的租户正在创建中，请稍后重试` | 信封 `409`：并发双击撞上 `uk_wx_appid`。弹窗会自己触发列表重拉，真实结果多半已经开通成功 |
+
+本地把两个后端配在一起（**两边默认端口都是 8080**，租户端 `application.yml:2` 写死 8080 但 `SERVER_PORT` 环境变量能覆盖）：
+
+```bash
+# 协会应用后端：:8080，需要 MySQL + Redis 在跑（Redis 不可用它会 fail-closed 回 500）
+cd application/server
+PLATFORM_APP_SECRET=dev-shared-secret SERVER_PORT=8080 mvn -B spring-boot:run -Dspring-boot.run.profiles=dev
+
+# 本平台后端：改到 8081，密钥与上面逐字一致
+cd platform/platform-server
+SERVER_PORT=8081 PLATFORM_APP_SERVER_ENABLED=true \
+  PLATFORM_APP_SERVER_BASE_URL=http://127.0.0.1:8080 \
+  PLATFORM_APP_SERVER_SECRET=dev-shared-secret mvn -B spring-boot:run
+```
+
+两个后端可以共用本机那一台 Redis，但库里不同 db：平台端 `database: ${REDIS_DATABASE:0}`、租户端写死 `database: 1`，
+所以防重放用的 `platform:sig:nonce:*` 键落在 db 1，与平台的令牌互不干扰。反过来说，**清 db 1 等于把租户端的防重放记录抹掉**，
+旧请求在 5 分钟时间窗内可以重放一次——排查时别顺手 flush。
+
+再把 `platform-web/vite.config.ts:5` 的 `backend` 从 `http://127.0.0.1:8080` 改指 8081
+（本地联调第一大坑：代理还指着协会应用后端，点「激活」会打到租户端的 `/api/authorizers` 上，
+回来的是对端的 404 而不是平台的报错，看起来像「平台没这个接口」）。
+`http://127.0.0.1:8080` 是回环地址，能过上面那条内网守卫；生产不能这么写。
+
 ## 2. 微信开放平台后台要填的东西
 
 本站对外只提供两个回调地址，路径固定：
@@ -299,7 +360,8 @@ HTTP 4xx 时响应体通常仍是同一份 JSON，`AliyunSmsSender` 按 `Code` �
 | --- | --- |
 | `/api/auth/*` | 登录、当前用户、改密、手机号绑定（`login`/`sms-code`/`login-sms` 免鉴权，其余都要令牌；`PUT /password` 成功即作废调用方自己那枚令牌；`POST /phone/sms-code`、`PUT /phone`、`DELETE /phone` 分别是绑定取码、绑定、解绑） |
 | `/api/platform/*` | 平台凭据、健康检查、ticket 列表、重新开启推送、`domains/{kind}`（`server`/`jump`，第三方平台账号自身的域名白名单） |
-| `/api/authorizers/*` | 授权小程序列表/详情/刷新/同步/解除、授权会话 |
+| `/api/authorizers/*` | 授权小程序列表/详情/刷新/同步/解除、授权会话（`GET /api/authorizers` 的筛选参数多一个 `tenantStatus`：`NONE`/`ACTIVATED`/`FAILED`，留空不过滤） |
+| `/api/authorizers/{appid}/activate` `…/admin-password` | 开通管理后台与重置首个管理员口令，两者都签名后转发给协会应用后端（契约见 §1-6 与 `application/server/README.md`）。body 分别是 `{adminUsername, adminPassword, code?}` 与 `{adminPassword, adminUsername?}`；**响应绝不回显口令**，初始密码只活在弹窗输入框里。失败按远端信封码再映射：401/403→502、400/404/409 原样、其余→502 |
 | `/api/authorizers/{appid}/…` | `code` `experience-qrcode` `pages` `code-info` `audit*` `publish` `gray-release*` `revert*` `release/*` |
 | `/api/authorizers/{appid}/…` | `basic-info` `nickname*` `signature` `avatar` `domains` `webview-domains` `categories*` `testers*` `media` |
 | `/api/templates` `/api/drafts` | 代码模板与草稿箱（草稿只能「转为模板」，微信无删除草稿接口） |
@@ -411,11 +473,38 @@ HTTP 4xx 时响应体通常仍是同一份 JSON，`AliyunSmsSender` 按 `Code` �
 - `sensitive_type=1` 的类目**必须随提交附上资质**（`qualify.exter_list[].inner_list[].name` 就是需要的证件名称，如《律师执业资格证》），
   而站内还没有资质图片上传与 `media_id` 换取入口，直接提交微信回 **`53311 需要提交资料信息`**。
   现在选中此类类目时界面会列出需要的资质名并说明这一后果、引导先到小程序后台提交，而不是让用户对着一个不明的错误码猜。
+- 开通这条链路的**两端密钥必须逐字一致**（`PLATFORM_APP_SERVER_SECRET` ↔ 租户端 `PLATFORM_APP_SECRET`），
+  且两台服务器的时钟差不能超过 5 分钟（对端 `signature-window-seconds` 默认 300，超窗一律签名校验失败）。
+  轮换不能只改一边：租户端先配上 `secret-previous` 同时接受新旧两把，这里换新值，等约 20 秒（读超时 + 时间窗余量）再清掉对端的旧密钥。
+- 对端的 401/403 一律再映射成 **信封 `502`，绝不外抛 401**：`platform-web/src/utils/request.ts` 见 HTTP 401 就清 token 硬跳登录页，
+  「对面密钥配错」会把运营人员从自己的会话里踢出去，表现得像平台把他登出了，而现场唯一线索是一句英文 `Unauthorized`。
+  400/404/409 原样透传，弹窗要按码区分「用户名重了」和「参数写错了」。
+- 管理员初始口令**在这套代码里没有任何落地处**：`V8` 没有口令列（加密也不存），审计 `requestSummary` 是手工拼的
+  `adminUsername=… code=…`（`OperationLogService` 只截断不脱敏，图省事传 `writeValueAsString(payload)` 就会把明文存进 `wechat_operation_log`），
+  `ActivateRequest`/`ResetPasswordRequest` 显式覆写了 `toString()`（record 的默认实现会带上口令，而 Spring 在参数绑定失败时会把请求值打进日志），
+  响应体不带口令，`TenantAppClient` 的日志只有 appid / 远端码 / tenantCode / 耗时。
+- 平台侧**还没有角色限制**：`AuthInterceptor` 只验登录、`sys_user.role` 在全仓没被强制过，所以任何启用中的运营账号都能激活并指定首个管理员。
+  本期只在 `wechat_operation_log` 留 `tenant.activate` / `tenant.reset_admin_password` 两条动作（含操作人 id 与用户名）作为事后可追溯，
+  按 `role=ADMIN` 收口是下一个独立 PR。租户侧也没有频率限制：MAC 先行校验已经挡掉廉价洪水（不通过时一次 Redis 写都不发生），
+  真需要时按 `keyId` 加一个 Redis `INCR` 即可。
+- 开通只写 V8 那 5 列（`tenant_id/tenant_code/tenant_status/activated_at/activate_error`），且**解除授权不会停用租户**：
+  `DELETE /api/authorizers/{appid}` 只动平台库的授权关系与令牌，不会去把对端 `tenant.status` 置 0，
+  那个协会的后台在真实环境里仍然可登录。本期刻意不做联动（要联动就得给租户端再加一个签名接口与一套撤销语义），
+  需要下线只能由租户侧运维直接改库——工程里没有任何改 `tenant.status` 的接口，别在工单里写「在平台后台下线」。
+- 传给租户端的 `logoUrl` 是微信的 `head_img`（在 `qlogo.cn`，按 Referer 防盗链）、`shortName` 是微信的 `alias`（微信号 ≠ 简称）：
+  两者都只是「比空着好」的初值，租户后台「协会信息」页可改，界面文案不承诺它就是最终值。
+- 激活只写 `tenant.wx_appid`（同时镜像到 `authorizer_appid`）和昵称快照 `tenant.wx_nick_name`，**不写 AppSecret**：
+  平台库本来就没有这个值，租户端 `wx_app_secret_enc` 留空。管理员到「设置 → 小程序配置」录入并保存之前，
+  该协会的小程序登录会一直报「该小程序尚未配置 AppSecret」，这是预期状态而不是开通失败。
+  平台后续修改小程序昵称也不会同步回租户端（昵称是激活时的快照）。
+- `PlatformEndToEndTest` 没有覆盖开通链路：它跑的是本机真库真 Redis，而开通要的是**第二个后端**。
+  这条链路由 `TenantAppClientContractTest`（`MockWebServer` 按字节重算签名）+ `AuthorizerActivationContractTest` 锁住，
+  真实的两后端联调与租户端 curl 验收见 §7。
 
 ## 6. 测试
 
 ```bash
-mvn -B test          # 270 个用例：250 个无需中间件 + 20 个连本机 MySQL/Redis 的 E2E（详见 §1.2）
+mvn -B test          # 304 个用例：284 个无需中间件 + 20 个连本机 MySQL/Redis 的 E2E（详见 §1.2）
 ```
 
 | 测试类 | 锁住的东西 |
@@ -439,6 +528,9 @@ mvn -B test          # 270 个用例：250 个无需中间件 + 20 个连本机 
 | `SmsCodeServiceTest` | 验证码策略（14 例，Redis 用内存替身）：签发只落 SHA-256 且三类键 TTL 各自正确、冷却期内重发拒绝并回剩余秒数、每号码第 11 条与每 IP 第 21 次分别被日/小时限额挡下、验证码一次一废、5 次校验失败即作废、尝试计数键继承验证码剩余 TTL、login 码与 bind 码互不通用且冷却相互独立、`discard()` 把码与两处配额一起回滚、空码直接拒、没签发过就校验失败、默认阈值与 `platform.sms.code.*` 覆盖值 |
 | `AuthServiceSmsLoginTest` | 手机号登录与绑定（17 例）：短信登录与密码登录走同一个会话出口（令牌一样带 `pwd_ver`）、验证码错/号码未绑/已过期回**同一句** 401、空值与格式错在消耗验证码之前就拦住、`+86` 与空格短横线先归一再查库、账号禁用即使码对也回 403、取码响应与号码有没有绑定完全一致、发送失败回滚配额且不把供应商原文透到界面、绑定码必须带登录上下文、密码错不烧掉这次验证码、只有码通过才写库、号码被他人占用回 409、重绑自己已绑的号码允许、解绑用显式 `set(phone, null)` 清空列且解绑必须带密码 |
 | `PlatformWebContractTest` | Controller 参数绑定、微信 errcode 与 HTTP 状态的映射、分页信封、平台密钥只回掩码、`PUT /auth/password` 两个字段能绑进请求体且原密码不符映射成 HTTP 403、`POST /auth/sms-code` 的 `phone` 与请求远端 IP 绑定、`POST /auth/login-sms` 的 401 映射、**429/409/502 只存在于信封 `code` 而 HTTP 恒 400**、`/auth/phone/sms-code` + `PUT`/`DELETE /auth/phone` 三条路由、免鉴权接口上空 body/坏 JSON 回 400 而不是 500 |
+| `AppServerSignatureGoldenVectorTest` | 协会应用后端 HMAC 签名的**同一组**黄金向量（5 例）：钉死的 keyId/method/path/timestamp/nonce/secret + 135 字节 body，断言 `sha256(body)` 与最终签名两个十六进制串；另一侧 `application/server` 的 `PlatformSignatureVerifierTest` 断言同样两个值，这是防两端实现漂移的唯一硬保障。另有 canonical string 的分隔与「PATH 不含 query」、密钥为空直接拒绝、nonce 长度与字符集 |
+| `TenantAppClientContractTest` | 开通出站契约（`MockWebServer`，12 例）：**从 `RecordedRequest.getBody().readByteArray()` 按字节重算签名**并断言相等（签的是实发字节，不是重新序列化的结果）、`Content-Type` 显式带 `charset=UTF-8`、`Content-Length` 等于 body 字节数且不是 chunked（对端按原始字节算 SHA-256）、四个 `X-Platform-*` 头齐全、`enabled=false` 与密钥为空时在**任何请求发出之前**就抛（请求数为 0）、中文与 emoji 字段往返不乱码、对端「HTTP 200 + 信封 code≠0」仍判失败（对端 `GlobalExceptionHandler` 只把 400/401/403/404/409 映射到同值 HTTP）、401/403/400/409 必须读出信封 `message`（回来是 HTML 才回退成状态码预览）、连接超时/读超时/无响应体三类各自成 `AppServerException`、`ListAppender` 断言日志里既没有初始口令也没有 payload |
+| `AuthorizerActivationContractTest` | 开通服务与 Web 层（17 例）：`ActivateRequest`/`ResetPasswordRequest` 字段绑定与响应绝不出现口令、成功只写 `tenant_id/tenant_code/tenant_status/activated_at/activate_error` 五列（断言 `getSqlSet()` 不含 `nick_name`/`head_img`/`refresh_token`，`activate_error` 是绑成 null 而不是不写，且 `updateById` 一次都不发）、审计 `requestSummary` 是手工拼的 `adminUsername=… code=…`（绝不 `writeValueAsString(payload)`，那里面有明文初始口令）、远端 401/403 出去是**信封 502 而不是 401**（`platform-web` 的 `request.ts` 见 401 会清 token 硬跳登录，对端密钥配错不能把运营踢出自己的会话）、409 原样透传且 `activate_error` 记 `[409] 该用户名已存在`、超长失败原因截到 255、名称没刷新过时本地就拦（零出站请求）、appid/用户名/密码/`code` 四类本地校验（含 `APPID/../admin` 这种会同时污染 path 与签名的形状）、未授权与「没开通就重置口令」各自 400、**重置失败不把 `tenant_status` 刷成 FAILED**、`page` 的 `tenantStatus` 有值才进 wrapper、`toVO` 带上五列且历史 NULL 读成 NONE |
 | `PlatformEndToEndTest` | 从扫码授权到发布/灰度/回退的完整链路（桩微信 + 真库表），含操作日志按 `commit`/`release` 等微信接口名精确检索、撤回与加速审核（含不传 `auditId` 的回落）、小程序码在真 MySQL 上的 `MEDIUMBLOB` 字节往返（`V5` 迁移建表 + 第二次读取零微信请求 + `refresh=true` 才回源）、服务类目走完整 HTTP 栈（桩按文档回扁平表 → `GET /all-categories` 仍是组装好的两级树、含 `sensitive_type` 与资质名 → `POST /categories` 发 `{first, second}` 到 `/cgi-bin/wxopen/addcategory`）、改密走完整 HTTP 栈（`V6` 的 `pwd_ver` 在真库上生效：改密前签发的令牌再调接口直接 401「密码已修改」、旧密码登不进去、新密码登录后接口才放行，用例跑完把密码还原回默认值）、手机号绑定与短信登录走完整 HTTP 栈（`V7` 的 `phone` 列与唯一索引在真 MySQL 上可用：未在册号码取码时响应一致但**桩收到的请求数不涨**、绑定码不能当登录码用（401）、60 秒内重取是 `HTTP 400 + 信封 429`、`/auth/me` 只回掩码不回完整号码、密码错先 403 且不消耗验证码、绑定后不带密码登录成功、解绑后该号码登录回到 401，短信侧由 `MockWebServer` 桩出 `Code=OK` 并从 `TemplateParam` 里读回真实码） |
 
 已在本机连真库、连真微信域名验证过（2026-11-17）：登录、凭据保存且只回掩码、安全模式的回调 URL 校验与票据推送
@@ -767,6 +859,20 @@ leave 过渡永远不结束，于是校验错误节点会以 `opacity:0`、高�
 不去动别人的进程；这个项目没有 `tsconfig.app.json`，类型检查只跑 `vue-tsc --noEmit`。
 另外页签 hidden 时 `el-dialog` 的 leave 过渡不会结束（节点滞留在 DOM），判断弹窗是否关闭要看 `dialog-fade-leave-active` 这个类而不是看节点存不存在（§6 前一轮已记过一次，这轮又踩）。
 
+租户开通这一轮补了 34 例（后端 270 → 304 全绿 = 284 免中间件 + 20 E2E：黄金向量 5 + 出站契约 12 + 服务与 Web 层 17）。
+签名同样不是「自己实现自己验」：`AppServerSignatureGoldenVectorTest` 与租户端 `PlatformSignatureVerifierTest`
+断言的是**同一组钉死常量**算出的同两个十六进制串（`sha256(body)` 与最终签名），两端各红一次才知道是谁漂了。
+出站契约里最关键的一条是从 `RecordedRequest.getBody().readByteArray()` **按字节**重算签名再比对：
+「签的字节 ≠ 发出去的字节」是这类实现最常见的死法——只要中间有人重新序列化一次，Jackson 的键序与
+`non_null` 差异就会让对端永远回一句「签名校验失败」，而两边日志看着都正确。
+缺配置与未启用那几条靠**请求数为 0** 守住，因为对端收到就会真建一个租户和一个 ADMIN，
+一个不该发出的请求在这里不是无害的。「HTTP 200 + 信封 `code≠0` 仍判失败」是对端 `GlobalExceptionHandler` 的怪癖
+（只有 400/401/403/404/409 会把 HTTP 状态一起改掉，其余走 200），所以本端的成功判定只看信封。
+
+本轮**没有**在浏览器里点过这条链路：`platform-web` 只跑了 `vue-tsc --noEmit` 与 `npm run build`（都绿），
+而点击流要两个后端同时在跑（两边默认端口都是 8080，见 §1-6）。跨机的 https/内网可达性、两台机器的真实时钟差、
+真 MySQL 8 上并发激活的 BCrypt 时序、租户端 Redis 真宕机时的 fail-closed（单测只 mock），也都要等 §7 那一步。
+
 仍只能等真实凭据与备案域名才能验证：真实 `component_appid`/`component_secret` 换取 token、出口 IP 白名单（缺失报 `40164`）、
 公网 https 备案域名的微信侧校验、已备案小程序才允许发布、宿主机 nginx 的证书链与 `/wx/` 透传（compose 已不含 caddy）。
 第三方平台的加急额度余量也没有可查接口，用超了只能等微信返回错误码。
@@ -780,8 +886,9 @@ leave 过渡永远不结束，于是校验错误节点会以 `opacity:0`、高�
 
 0. **部署自检**：`curl https://<域名>/wx/health` 回 `ok` —— 同时证明 api 镜像是重新构建的、宿主机 nginx 的 `/wx/` 透传正常；
    `docker compose logs api` 里不该再有每 30 秒一条的 `timestamp` 缺参异常，业务失败现在都是一行 `业务异常 ... message=...`。
-   若小程序码报「后端没有这个接口」，就是 `docker compose build api` 没跑或没生效。日志里还应看到 Flyway 把架构升到 `7 - sys user phone`
-   （`6` 是 `pwd_ver`）；没跑 `V7` 就没有 `sys_user.phone` 列，手机号登录整条链路不可用，改密也只能挡住「新的一次登录」。
+   若小程序码报「后端没有这个接口」，就是 `docker compose build api` 没跑或没生效。日志里还应看到 Flyway 把架构升到 `8 - authorizer tenant activation`
+   （`6` 是 `pwd_ver`、`7` 是 `sys_user.phone`）；没跑 `V7` 就没有 `sys_user.phone` 列，手机号登录整条链路不可用，改密也只能挡住「新的一次登录」；
+   没跑 `V8` 就没有 `tenant_status` 那 5 列，小程序列表的「管理后台」列与其筛选会直接报错。
 1. **凭据落库 + 票据**：按 `deploy/docker-compose.yml` 的 `environment` 列出哪些要填，在 `deploy/` 下本地新建 env 填真实
    `component_appid`/`component_secret`/消息加解密密钥与 `aes_key`（仓库里不放 env 文件，也不要把密钥抄进任何提交物），
    同一份 env 里 `PLATFORM_JWT_SECRET` 也要填——留空时登录令牌的密钥每次启动随机生成，**每次重启所有人都得重新登录**。
@@ -832,5 +939,33 @@ leave 过渡永远不结束，于是校验错误节点会以 `opacity:0`、高�
    「手机号未绑定任何账号，跳过短信发送」、`grep` 不到对应的「验证码短信已提交阿里云」——这一步是在验你没有把在册用户名单泄露出去。
 7. 最后确认「解绑」可用（要密码）：解绑后该号码登录回 401，`/api/auth/me` 不再回 `phoneMasked`。
 
+**另：管理后台开通（只依赖协会应用后端，可与上面 1–6 步并行验收）**
+
+1. 租户端先单独过：`application/server` 的日志里 Flyway 应升到 `21 - tenant activation`，
+   `SHOW INDEX FROM tenant WHERE Key_name='uk_wx_appid'` 有这一行（`V21` 是把普通索引换成唯一索引，
+   升级前那句重复 `wx_appid` 自检必须为空）。然后照 `application/server/README.md`「平台方接口」末尾那段
+   纯 `curl` + `openssl` 打一次，正向 + 三个负例（原样重发→401 nonce 重复、时间戳减 400 秒→401 超窗、
+   改签名一个字符→401 验签失败）都过，再确认不带 `PLATFORM_APP_SECRET` 启动时是 **403 而不是放行**。
+   这一步不需要平台，能过就说明租户端签名层与建租户逻辑本身是对的。
+2. 两端密钥逐字一致、`PLATFORM_APP_SERVER_ENABLED=true`、`PLATFORM_APP_SERVER_BASE_URL` 是 https 或同 VPC 内网地址，
+   两台机器各跑一次 `date -u` 确认相差在几秒内。
+3. 真实点击流：登录 → 小程序列表 →「管理后台」列显示「未开通」→ 点「激活」→ 弹窗里核对名称与 AppID
+   （名称是空的就先点「刷新信息」，本地会拦下不发出请求）→「生成」一个初始口令 → 确认 →
+   结果面板出 `租户标识 / 管理员账号 / 初始密码 / 后台地址`，复制走 → 列表变「已开通」，按「已开通」筛选能查到这一条。
+4. 日志侧两条硬性检查：`docker compose logs api | grep -c "<刚用的初始口令>"` 必须是 **0**
+   （`wechat_operation_log` 里也不该有，`SELECT request_summary FROM wechat_operation_log WHERE action='tenant.activate' ORDER BY id DESC LIMIT 1`
+   只回 `adminUsername=… code=…`）；租户端那一行 INFO 只有 `tenantId/code/wxAppid/adminUsername`。
+5. 拿这组凭据登 `application/admin-web` 的 `/login`（只要用户名+密码，不需要租户上下文），
+   进去应先被要求改密；改密后此前签发的令牌全部作废，这是 `pwd_ver` 的正常行为而不是登录 bug。
+6. 两个必看的负例：
+   - 用户名填 `admin`（种子已占）→ 弹窗内联显示「该用户名已存在」并提示换名，**运营仍留在平台里不被登出**；
+   - 故意把一端密钥改错 → 信封 `502` 且 `activate_error` 带 `[401]` 前缀、列表悬停能看到原因，同样**不能把运营踢出登录**。
+     这两条是 §5 那条「绝不外抛 401」再映射的真实回归点。
+7. 补一次「重置口令」：在后台已登录的会话下一次请求就该掉线，用新密码能登进去且再次要求改密；
+   弹窗里那份新密码同样只显示一次、关掉就没了。
+8. 条件允许时再验一次租户端 Redis 不可用（停掉容器即可）：应回 `500 防重放存储（Redis）不可用，已拒绝本次开通请求`，
+   而不是「跳过防重放照样放行」——单测只 mock 过这一条。
+
 跑通这 6 步即认为「第三方平台网站可管理开发与发布」在真实环境成立；步骤 1–3 是纯凭据问题，4–6 才需要真的代码包与备案完成的主体。
 上面那段短信验收只花几条短信的钱，不需要等微信侧的授权与备案，可以先做完把这条通道打开。
+管理后台开通这一段更省事：它只需要第二个后端起着，不依赖微信凭据与备案域名，本地就能整段验完。

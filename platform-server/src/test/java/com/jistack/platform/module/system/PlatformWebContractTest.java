@@ -309,7 +309,7 @@ class PlatformWebContractTest {
     @Test
     @DisplayName("列表分页信封 {code,message,data:{records,total,page,size}}")
     void pageEnvelope() throws Exception {
-        when(authorizerService.page(eq("协会"), any(), eq(1L), eq(20L))).thenReturn(
+        when(authorizerService.page(eq("协会"), any(), any(), eq(1L), eq(20L))).thenReturn(
                 new PageResult<>(List.of(Map.of("appid", "wx1", "nickName", "示例协会")), 1, 1, 20));
 
         mvc.perform(get("/api/authorizers").param("keyword", "协会"))

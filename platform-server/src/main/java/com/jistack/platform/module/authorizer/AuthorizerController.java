@@ -29,9 +29,10 @@ public class AuthorizerController {
     public ApiResponse<PageResult<Map<String, Object>>> page(
             @RequestParam(required = false) String keyword,
             @RequestParam(required = false) String authState,
+            @RequestParam(required = false) String tenantStatus,
             @RequestParam(defaultValue = "1") long page,
             @RequestParam(defaultValue = "20") long size) {
-        return ApiResponse.ok(authorizerService.page(keyword, authState, page, size));
+        return ApiResponse.ok(authorizerService.page(keyword, authState, tenantStatus, page, size));
     }
 
     @GetMapping("/{appid}")
@@ -61,6 +62,39 @@ public class AuthorizerController {
     public ApiResponse<Void> revoke(@PathVariable String appid) {
         authorizerService.revoke(appid);
         return ApiResponse.ok();
+    }
+
+    public record ActivateRequest(String adminUsername, String adminPassword, String code) {
+
+        /** record 的默认 toString 会打出 adminPassword，而绑定失败时 Spring 会原样写进日志。 */
+        @Override
+        public String toString() {
+            return "ActivateRequest[adminUsername=" + adminUsername + ", adminPassword=<redacted>, code=" + code + "]";
+        }
+    }
+
+    /** 在协会应用后端开通这个小程序的管理后台，并建出第一个管理员账号。 */
+    @PostMapping("/{appid}/activate")
+    public ApiResponse<Map<String, Object>> activate(@PathVariable String appid,
+                                                     @RequestBody ActivateRequest request) {
+        return ApiResponse.ok(authorizerService.activate(appid, request.adminUsername(),
+                request.adminPassword(), request.code()));
+    }
+
+    public record ResetPasswordRequest(String adminUsername, String adminPassword) {
+
+        @Override
+        public String toString() {
+            return "ResetPasswordRequest[adminUsername=" + adminUsername + ", adminPassword=<redacted>]";
+        }
+    }
+
+    /** 运营没抄下初始密码时的补救：重置口令并作废该账号的全部旧登录状态。 */
+    @PostMapping("/{appid}/admin-password")
+    public ApiResponse<Map<String, Object>> resetAdminPassword(@PathVariable String appid,
+                                                               @RequestBody ResetPasswordRequest request) {
+        return ApiResponse.ok(authorizerService.resetAdminPassword(appid, request.adminUsername(),
+                request.adminPassword()));
     }
 
     /** 微信侧授权关系为准，补录本地缺失的小程序。 */

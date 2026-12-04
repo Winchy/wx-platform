@@ -6,7 +6,7 @@ export default { name: 'AuthorizerListView' }
 import { onMounted, reactive, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { Delete, Promotion, Refresh, Search, User } from '@element-plus/icons-vue'
+import { CircleCheck, Delete, Promotion, Refresh, Search, User } from '@element-plus/icons-vue'
 
 import {
   listAuthorizers,
@@ -15,9 +15,15 @@ import {
   type AuthorizerItem,
   type AuthorizerQueryParams
 } from '@/api/authorizer'
-import { EmptyState, PageHeader, StatusTag } from '@/components'
+import {
+  ActivateTenantDialog,
+  EmptyState,
+  PageHeader,
+  ResetAdminPasswordDialog,
+  StatusTag
+} from '@/components'
 import { displayValue, formatDateTime, formatRelativeTime } from '@/utils/format'
-import { authStateOptions } from '@/utils/status'
+import { authStateOptions, tenantStatusOptions } from '@/utils/status'
 import { describeError } from '@/utils/request'
 
 const router = useRouter()
@@ -31,17 +37,49 @@ const errorMessage = ref('')
 const query = reactive<Required<AuthorizerQueryParams>>({
   keyword: '',
   authState: '',
+  tenantStatus: '',
   page: 1,
   size: 20
 })
 
 const refreshingAppid = ref('')
 const revokingAppid = ref('')
+
+/** 弹窗一次只服务一行：记住这一行即可，忙碌态由弹窗自己管 */
+const activateTarget = ref<AuthorizerItem | null>(null)
+const activateVisible = ref(false)
+const resetTarget = ref<AuthorizerItem | null>(null)
+const resetVisible = ref(false)
+
 /** el-table 插槽只提供松类型的 row，这里用下标回到强类型数组 */
 function rowAt(index: number): AuthorizerItem {
   return rows.value[index]
 }
 
+function isActivated(row: AuthorizerItem): boolean {
+  return row.tenantStatus === 'ACTIVATED'
+}
+
+/** 状态标签本身放不下原因和标识，交给悬浮说明 */
+function tenantTip(row: AuthorizerItem): string {
+  if (row.tenantStatus === 'FAILED') {
+    return `上次开通失败：${row.activateError || '协会应用后端拒绝了这次请求'}`
+  }
+  if (row.tenantStatus === 'ACTIVATED') {
+    return `租户标识 ${row.tenantCode || '未返回'} · 开通于 ${formatDateTime(row.activatedAt)}`
+  }
+  return ''
+}
+
+function openActivate(row: AuthorizerItem): void {
+  activateTarget.value = row
+  activateVisible.value = true
+}
+
+function openResetPassword(row: AuthorizerItem): void {
+  resetTarget.value = row
+  resetVisible.value = true
+}
 
 async function load(): Promise<void> {
   loading.value = true
@@ -50,6 +88,7 @@ async function load(): Promise<void> {
     const page = await listAuthorizers({
       keyword: query.keyword.trim() || undefined,
       authState: query.authState || undefined,
+      tenantStatus: query.tenantStatus || undefined,
       page: query.page,
       size: query.size
     })
@@ -72,6 +111,7 @@ function onSearch(): void {
 function onReset(): void {
   query.keyword = ''
   query.authState = ''
+  query.tenantStatus = ''
   query.page = 1
   void load()
 }
@@ -180,6 +220,20 @@ onMounted(() => {
           <el-select v-model="query.authState" placeholder="授权状态" style="width: 160px" clearable @change="onSearch">
             <el-option v-for="item in authStateOptions" :key="item.value" :value="item.value" :label="item.label" />
           </el-select>
+          <el-select
+            v-model="query.tenantStatus"
+            placeholder="管理后台"
+            style="width: 150px"
+            clearable
+            @change="onSearch"
+          >
+            <el-option
+              v-for="item in tenantStatusOptions"
+              :key="item.value"
+              :value="item.value"
+              :label="item.label"
+            />
+          </el-select>
           <div class="filter-bar__right">
             <el-button @click="onReset">重置</el-button>
             <el-button type="primary" :loading="loading" @click="onSearch">查询</el-button>
@@ -240,6 +294,22 @@ onMounted(() => {
             </template>
           </el-table-column>
 
+          <el-table-column label="管理后台" width="120">
+            <template #default="{ $index }: { $index: number }">
+              <el-tooltip
+                :content="tenantTip(rowAt($index))"
+                placement="top"
+                :show-after="180"
+                :disabled="!tenantTip(rowAt($index))"
+                popper-class="app-tip-popper"
+              >
+                <span class="nowrap">
+                  <StatusTag kind="tenantStatus" :value="rowAt($index).tenantStatus" />
+                </span>
+              </el-tooltip>
+            </template>
+          </el-table-column>
+
           <el-table-column label="线上版本" width="110">
             <template #default="{ $index }: { $index: number }">
               <span class="mono">{{ displayValue(rowAt($index).releaseVersion, '未发布') }}</span>
@@ -255,9 +325,28 @@ onMounted(() => {
             </template>
           </el-table-column>
 
-          <el-table-column label="操作" width="250" fixed="right">
+          <el-table-column label="操作" width="300" fixed="right">
             <template #default="{ $index }: { $index: number }">
               <div class="row-actions">
+                <el-button
+                  v-if="!isActivated(rowAt($index))"
+                  text
+                  type="primary"
+                  size="small"
+                  @click="openActivate(rowAt($index))"
+                >
+                  <el-icon><CircleCheck /></el-icon>
+                  <span>激活</span>
+                </el-button>
+                <el-button
+                  v-else
+                  text
+                  type="primary"
+                  size="small"
+                  @click="openResetPassword(rowAt($index))"
+                >
+                  重置口令
+                </el-button>
                 <el-button text type="primary" size="small" @click="openWorkbench(rowAt($index))">
                   <el-icon><Promotion /></el-icon>
                   <span>工作台</span>
@@ -299,6 +388,14 @@ onMounted(() => {
           />
         </div>
       </section>
+
+      <ActivateTenantDialog
+        v-model="activateVisible"
+        :authorizer="activateTarget"
+        @activated="load"
+        @refresh="load"
+      />
+      <ResetAdminPasswordDialog v-model="resetVisible" :authorizer="resetTarget" @reset="load" />
     </div>
   </div>
 </template>
