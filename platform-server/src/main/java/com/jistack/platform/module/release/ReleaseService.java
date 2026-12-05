@@ -1,6 +1,7 @@
 package com.jistack.platform.module.release;
 
 import com.jistack.platform.common.web.BizException;
+import com.jistack.platform.module.system.PlatformDomainService;
 import com.jistack.platform.wechat.client.MiniProgramApi;
 import com.jistack.platform.wechat.service.AuthorizerWriter;
 import com.jistack.platform.wechat.service.WechatCaller;
@@ -32,6 +33,7 @@ import java.util.Map;
 public class ReleaseService {
 
     private final WechatCaller caller;
+    private final PlatformDomainService platformDomainService;
     private final AuthorizerWriter authorizerWriter;
     private final AppReleaseMapper releaseMapper;
     private final AuditRecordMapper auditMapper;
@@ -507,6 +509,7 @@ public class ReleaseService {
 
     @Transactional
     public AppRelease publish(String authorizerAppid) {
+        syncPlatformDomains(authorizerAppid);
         callAuth(authorizerAppid, "release", MiniProgramApi::release);
         return markStatus(authorizerAppid, "PUBLISHED", null);
     }
@@ -526,6 +529,7 @@ public class ReleaseService {
                 && !Boolean.TRUE.equals(supportExperiencerFirst)) {
             throw new BizException("灰度比例为 0 时，需开启「开发者优先」或「体验成员优先」");
         }
+        syncPlatformDomains(authorizerAppid);
         JsonNode node = callAuth(authorizerAppid, "grayrelease", (api, token) ->
                 MiniProgramApi.grayRelease(api, token, grayPercentage, supportDebuggerFirst, supportExperiencerFirst));
         markStatus(authorizerAppid, "GRAY", String.valueOf(grayPercentage));
@@ -640,6 +644,22 @@ public class ReleaseService {
         release.setUpdatedAt(LocalDateTime.now());
         releaseMapper.updateById(release);
         return release;
+    }
+
+    /**
+     * 发布上线后微信会用第三方平台配置的服务器域名覆盖小程序自配的清单，
+     * 平台域名没写进 requestdomain 时线上请求会全部失败，所以同步失败就中止发布。
+     */
+    private void syncPlatformDomains(String authorizerAppid) {
+        try {
+            List<String> added = platformDomainService.syncAuthorizerDomains(authorizerAppid);
+            if (!added.isEmpty()) {
+                log.info("发布前已补入平台服务器域名 appid={} domains={}", authorizerAppid, added);
+            }
+        } catch (RuntimeException ex) {
+            throw new BizException(502, "发布前同步平台服务器域名失败，已中止发布（否则上线后旧域名会被清空）："
+                    + ex.getMessage(), ex);
+        }
     }
 
     private JsonNode callAuth(String authorizerAppid, String action, WechatCaller.AuthCall call) {

@@ -1,6 +1,7 @@
 package com.jistack.platform.module.release;
 
 import com.jistack.platform.common.web.BizException;
+import com.jistack.platform.module.system.PlatformDomainService;
 import com.jistack.platform.wechat.client.WechatApiClient;
 import com.jistack.platform.wechat.service.AuthorizerWriter;
 import com.jistack.platform.wechat.service.WechatCaller;
@@ -24,6 +25,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -46,6 +48,7 @@ class ReleaseWorkflowTest {
     private WechatCaller caller;
     private AppReleaseMapper releaseMapper;
     private AuditRecordMapper auditMapper;
+    private PlatformDomainService platformDomainService;
     private ReleaseService service;
 
     @BeforeEach
@@ -66,7 +69,9 @@ class ReleaseWorkflowTest {
 
         releaseMapper = mock(AppReleaseMapper.class);
         auditMapper = mock(AuditRecordMapper.class);
-        service = new ReleaseService(caller, mock(AuthorizerWriter.class), releaseMapper, auditMapper, json);
+        platformDomainService = mock(PlatformDomainService.class);
+        service = new ReleaseService(caller, platformDomainService, mock(AuthorizerWriter.class),
+                releaseMapper, auditMapper, json);
     }
 
     @AfterEach
@@ -326,6 +331,33 @@ class ReleaseWorkflowTest {
         assertThat(take().getPath()).startsWith("/wxa/release");
         assertThat(passed.getStatus()).isEqualTo("PUBLISHED");
         verify(caller).authorizer(eq(APPID), eq("release"), any());
+    }
+
+    @Test
+    @DisplayName("发布前先把平台已发布域名补进该小程序的 requestdomain")
+    void publishSyncsPlatformDomainsFirst() throws Exception {
+        ok("{\"errcode\":0}");
+        AppRelease passed = existing(11L, "AUDIT_PASS");
+        when(releaseMapper.selectOne(any())).thenReturn(passed);
+
+        service.publish(APPID);
+
+        org.mockito.InOrder order = inOrder(platformDomainService, caller);
+        order.verify(platformDomainService).syncAuthorizerDomains(APPID);
+        order.verify(caller).authorizer(eq(APPID), eq("release"), any());
+    }
+
+    @Test
+    @DisplayName("同步平台域名失败时中止发布，避免上线后旧域名被清空")
+    void publishAbortsWhenDomainSyncFails() {
+        when(platformDomainService.syncAuthorizerDomains(APPID))
+                .thenThrow(new BizException(502, "requestdomain 修改额度已用完"));
+
+        assertThatThrownBy(() -> service.publish(APPID))
+                .isInstanceOf(BizException.class)
+                .hasMessageContaining("已中止发布");
+
+        assertThat(server.getRequestCount()).isZero();
     }
 
     @Test

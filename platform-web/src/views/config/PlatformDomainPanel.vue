@@ -6,7 +6,9 @@ import { Refresh, Upload } from '@element-plus/icons-vue'
 import {
   getPlatformDomainConfirmFile,
   getPlatformDomains,
+  syncPlatformDomainsToAuthorizers,
   updatePlatformDomains,
+  type AuthorizerDomainSyncResult,
   type PlatformDomainConfirmFile,
   type PlatformDomainKind,
   type PlatformDomains
@@ -31,6 +33,8 @@ const action = ref<Action>('set')
 const newHost = ref('')
 const modifyPublishedTogether = ref(false)
 const confirmFile = ref<PlatformDomainConfirmFile | null>(null)
+const syncResult = ref<AuthorizerDomainSyncResult | null>(null)
+const syncing = ref(false)
 
 const activeHint = computed(() => kindMetas.find((item) => item.value === kind.value)?.hint ?? '')
 const invalid = computed<string[]>(() => data.value?.invalid ?? [])
@@ -38,6 +42,13 @@ const published = computed<string[]>(() => data.value?.published ?? [])
 const quotaText = computed(() => {
   if (!data.value) return ''
   return `上限 ${data.value.limit} 个，当前测试版 ${data.value.testing.length} 个；每月最多申请修改 50 次，建议一次改到位。`
+})
+const syncSummary = computed(() => {
+  const result = syncResult.value
+  if (!result) return ''
+  if (result.hint) return result.hint
+  if (!result.total) return `已发布域名 ${result.domains.length} 个，暂无已授权小程序`
+  return `已发布域名 ${result.domains.length} 个：${result.succeeded} 个已同步，${result.failed} 个失败`
 })
 
 /** 微信要的是裸主机名：带协议头、路径或端口都会被判成无效域名。 */
@@ -121,17 +132,43 @@ async function onSubmit(): Promise<void> {
   submitting.value = true
   errorText.value = ''
   try {
-    data.value = await updatePlatformDomains(kind.value, {
+    const updated = await updatePlatformDomains(kind.value, {
       action: action.value,
       domains: list,
       modifyPublishedTogether: modifyPublishedTogether.value
     })
-    working.value = [...(data.value?.testing ?? [])]
-    ElMessage.success('白名单已更新，授权小程序的域名配置只能取其中的子集')
+    data.value = updated
+    working.value = [...(updated.testing ?? [])]
+    syncResult.value = updated.authorizerSync ?? null
+    if (updated.authorizerSync?.failed) {
+      ElMessage.warning(syncSummary.value)
+    } else if (updated.authorizerSync) {
+      ElMessage.success(`白名单已更新，${syncSummary.value}`)
+    } else {
+      ElMessage.success('白名单已更新，授权小程序的域名配置只能取其中的子集')
+    }
   } catch (err) {
     errorText.value = describeError(err)
   } finally {
     submitting.value = false
+  }
+}
+
+/** 平台白名单不会自己出现在小程序后台，已授权的小程序需要逐个补 requestdomain。 */
+async function onSyncAuthorizers(): Promise<void> {
+  syncing.value = true
+  errorText.value = ''
+  try {
+    syncResult.value = await syncPlatformDomainsToAuthorizers()
+    if (syncResult.value.failed) {
+      ElMessage.warning(syncSummary.value)
+    } else {
+      ElMessage.success(syncSummary.value)
+    }
+  } catch (err) {
+    errorText.value = describeError(err)
+  } finally {
+    syncing.value = false
   }
 }
 
@@ -147,6 +184,7 @@ async function loadConfirmFile(): Promise<void> {
 function onKindChange(): void {
   action.value = 'set'
   newHost.value = ''
+  syncResult.value = null
   void load()
 }
 
@@ -168,9 +206,9 @@ onMounted(() => {
     </h3>
 
     <el-alert type="info" show-icon :closable="false" class="mb-12"
-      title="授权给第三方代开发的小程序，其服务器域名与业务域名都只能取自这份白名单；先在这里登记，再去小程序详情页配置域名。" />
+      title="授权给第三方代开发的小程序，其服务器域名与业务域名都只能取自这份白名单；勾选「同时修改全网发布版」后，服务器域名会自动补进各授权小程序的 request 合法域名。" />
 
-    <el-radio-group :model-value="kind" class="mb-12" @change="onKindChange()">
+    <el-radio-group v-model="kind" class="mb-12" @change="onKindChange()">
       <el-radio-button v-for="item in kindMetas" :key="item.value" :value="item.value">{{ item.label }}</el-radio-button>
     </el-radio-group>
 
@@ -214,7 +252,7 @@ onMounted(() => {
       <span class="editor__field">
         <el-checkbox v-model="modifyPublishedTogether">同时修改全网发布版</el-checkbox>
         <span class="hint hint--inline">
-          {{ modifyPublishedTogether ? '线上小程序会立刻跟着变，删除前请确认没有已发布的小程序在用。' : '只改测试版；线上要立即用上新域名时再勾选。' }}
+          {{ modifyPublishedTogether ? '线上小程序会立刻跟着变，删除前请确认没有已发布的小程序在用；提交后会自动补进各授权小程序的 request 合法域名。' : '只改测试版；线上要立即用上新域名时再勾选。' }}
         </span>
       </span>
 
@@ -238,6 +276,31 @@ onMounted(() => {
           <span v-if="!invalid.length" class="hint">无</span>
         </div>
       </div>
+    </div>
+
+    <div v-if="kind === 'server'" class="sync">
+      <div class="sync__head">
+        <el-button :loading="syncing" @click="onSyncAuthorizers">同步已发布域名到授权小程序</el-button>
+        <span class="hint hint--inline">
+          白名单不会自动出现在小程序后台的 request 合法域名里，这里按「全网发布版」逐个补齐；发布/灰度前也会自动再补一次。
+        </span>
+      </div>
+      <template v-if="syncResult">
+        <el-alert class="mb-12" :closable="false" show-icon
+          :type="syncResult.failed ? 'warning' : 'success'" :title="syncSummary" />
+        <ul v-if="syncResult.results.length" class="sync__list">
+          <li v-for="row in syncResult.results" :key="row.appid">
+            <span class="mono">{{ row.appid }}</span>
+            <span>{{ row.nickName || '未命名小程序' }}</span>
+            <el-tag size="small" effect="plain"
+              :type="row.status === 'FAILED' ? 'danger' : row.status === 'SYNCED' ? 'success' : 'info'">
+              {{ row.status === 'FAILED' ? '失败' : row.status === 'SYNCED' ? '已补齐' : '本就齐全' }}
+            </el-tag>
+            <span v-if="row.added.length" class="hint hint--inline">补充：{{ row.added.join('、') }}</span>
+            <span v-if="row.reason" class="hint hint--inline">{{ row.reason }}</span>
+          </li>
+        </ul>
+      </template>
     </div>
 
     <div v-if="confirmFile?.fileContent" class="verify">
@@ -303,6 +366,34 @@ onMounted(() => {
 
 .verify {
   margin-top: 14px;
+}
+
+.sync {
+  margin-top: 16px;
+  padding-top: 14px;
+  border-top: 1px dashed var(--app-border, #dcdfe6);
+}
+
+.sync__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+}
+
+.sync__list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.sync__list li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 0;
+  font-size: 13px;
 }
 
 .strong {

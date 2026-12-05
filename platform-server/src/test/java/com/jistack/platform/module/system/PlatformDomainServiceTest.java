@@ -1,6 +1,8 @@
 package com.jistack.platform.module.system;
 
 import com.jistack.platform.common.web.BizException;
+import com.jistack.platform.module.authorizer.Authorizer;
+import com.jistack.platform.module.authorizer.AuthorizerMapper;
 import com.jistack.platform.wechat.client.WechatApiClient;
 import com.jistack.platform.wechat.service.WechatCaller;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -33,6 +35,8 @@ import static org.mockito.Mockito.when;
 class PlatformDomainServiceTest {
 
     private static final String TOKEN = "COMPONENT_ACCESS_TOKEN";
+    private static final String AUTHORIZER_TOKEN = "AUTHORIZER_ACCESS_TOKEN";
+    private static final String APPID = "wxauthorizer000001";
     private static final String SERVER_PAYLOAD = """
             {"errcode":0,"errmsg":"ok",
              "published_wxa_server_domain":"api.mock.example;h5.mock.example",
@@ -49,6 +53,7 @@ class PlatformDomainServiceTest {
 
     private MockWebServer server;
     private PlatformDomainService service;
+    private AuthorizerMapper authorizerMapper;
 
     @BeforeEach
     void setUp() throws Exception {
@@ -61,7 +66,13 @@ class PlatformDomainServiceTest {
             WechatCaller.ComponentCall call = invocation.getArgument(1, WechatCaller.ComponentCall.class);
             return call.apply(api, TOKEN);
         });
-        service = new PlatformDomainService(caller);
+        when(caller.authorizer(anyString(), anyString(), any())).thenAnswer(invocation -> {
+            WechatCaller.AuthCall call = invocation.getArgument(2, WechatCaller.AuthCall.class);
+            return call.apply(api, AUTHORIZER_TOKEN);
+        });
+        authorizerMapper = mock(AuthorizerMapper.class);
+        when(authorizerMapper.selectList(any())).thenReturn(List.of());
+        service = new PlatformDomainService(caller, authorizerMapper);
     }
 
     @AfterEach
@@ -180,5 +191,137 @@ class PlatformDomainServiceTest {
 
         assertThat(result).containsEntry("fileName", "mock-confirm.txt").containsEntry("fileContent", "abc123");
         assertThat(take().getPath()).startsWith("/cgi-bin/component/get_domain_confirmfile");
+    }
+
+    // -------------------------------------------------- 同步到授权小程序
+
+    @Test
+    @DisplayName("服务器域名同步到全网发布版后，自动补进每个授权小程序的 requestdomain")
+    @SuppressWarnings("unchecked")
+    void publishSyncsDomainsIntoAuthorizerRequestDomains() throws Exception {
+        when(authorizerMapper.selectList(any())).thenReturn(List.of(authorizedApp(APPID, "某某协会")));
+        ok("{\"errcode\":0,\"errmsg\":\"ok\"}");
+        ok(SERVER_PAYLOAD);
+        ok("{\"errcode\":0,\"requestdomain\":[\"https://api.mock.example\"]}");
+        ok("{\"errcode\":0,\"errmsg\":\"ok\"}");
+
+        Map<String, Object> result = service.update("server", "set",
+                List.of("api.mock.example", "h5.mock.example"), true);
+
+        Map<String, Object> sync = (Map<String, Object>) result.get("authorizerSync");
+        assertThat(sync).containsEntry("total", 1).containsEntry("succeeded", 1).containsEntry("failed", 0);
+        List<Map<String, Object>> rows = (List<Map<String, Object>>) sync.get("results");
+        assertThat(rows.get(0)).containsEntry("appid", APPID).containsEntry("status", "SYNCED");
+        assertThat(rows.get(0).get("added")).isEqualTo(List.of("https://h5.mock.example"));
+
+        take(); // 平台写接口
+        take(); // 平台读接口
+        JsonNode current = bodyOf(take());
+        assertThat(current.path("action").asText()).isEqualTo("get");
+        JsonNode add = bodyOf(take());
+        assertThat(add.path("action").asText()).isEqualTo("add");
+        // requestdomain 必须带 https://，平台白名单里存的是裸主机名
+        assertThat(add.path("requestdomain").get(0).asText()).isEqualTo("https://h5.mock.example");
+        assertThat(add.path("requestdomain")).hasSize(1);
+    }
+
+    @Test
+    @DisplayName("已配置过的域名不重复提交，省下每月 50 次修改额度")
+    @SuppressWarnings("unchecked")
+    void skipsDomainsAlreadyPresent() throws Exception {
+        when(authorizerMapper.selectList(any())).thenReturn(List.of(authorizedApp(APPID, "某某协会")));
+        ok("{\"errcode\":0}");
+        ok(SERVER_PAYLOAD);
+        // 大小写与结尾斜杠不同也算同一个域名
+        ok("{\"errcode\":0,\"requestdomain\":[\"https://api.mock.example\",\"https://H5.mock.example/\"]}");
+
+        Map<String, Object> result = service.update("server", "add",
+                List.of("api.mock.example", "h5.mock.example"), true);
+
+        Map<String, Object> sync = (Map<String, Object>) result.get("authorizerSync");
+        List<Map<String, Object>> rows = (List<Map<String, Object>>) sync.get("results");
+        assertThat(rows.get(0)).containsEntry("status", "UP_TO_DATE");
+        assertThat(rows.get(0).get("added")).isEqualTo(List.of());
+        // 写入、读取、小程序读取共 3 次，没有多余的 add
+        assertThat(server.getRequestCount()).isEqualTo(3);
+    }
+
+    @Test
+    @DisplayName("发布前兜底：只给目标小程序补缺失域名")
+    void syncAuthorizerAddsOnlyMissing() throws Exception {
+        ok(SERVER_PAYLOAD);
+        ok("{\"errcode\":0,\"requestdomain\":[\"https://api.mock.example\"]}");
+        ok("{\"errcode\":0,\"errmsg\":\"ok\"}");
+
+        assertThat(service.syncAuthorizerDomains(APPID))
+                .containsExactly("https://h5.mock.example");
+
+        assertThat(take().getPath()).startsWith("/cgi-bin/component/modify_wxa_server_domain");
+        assertThat(bodyOf(take()).path("action").asText()).isEqualTo("get");
+        JsonNode add = bodyOf(take());
+        assertThat(add.path("action").asText()).isEqualTo("add");
+        assertThat(add.path("requestdomain").get(0).asText()).isEqualTo("https://h5.mock.example");
+    }
+
+    @Test
+    @DisplayName("没有已发布域名时手动同步直接返回，不调用小程序接口")
+    void manualSyncNoopWithoutPublishedDomains() throws Exception {
+        when(authorizerMapper.selectList(any())).thenReturn(List.of(authorizedApp(APPID, "某某协会")));
+        ok("{\"errcode\":0,\"published_wxa_server_domain\":\"\"}");
+
+        Map<String, Object> result = service.syncAllAuthorizers();
+
+        assertThat(result).containsEntry("total", 0).containsEntry("succeeded", 0).containsEntry("failed", 0);
+        assertThat(String.valueOf(result.get("hint"))).contains("还没有已发布");
+        assertThat(server.getRequestCount()).isEqualTo(1);
+    }
+
+    @Test
+    @DisplayName("微信只接收一部分域名时按失败上报，不能显示已同步")
+    @SuppressWarnings("unchecked")
+    void treatsInvalidDomainsAsFailure() throws Exception {
+        when(authorizerMapper.selectList(any())).thenReturn(List.of(authorizedApp(APPID, "某某协会")));
+        ok(SERVER_PAYLOAD);
+        ok("{\"errcode\":0,\"requestdomain\":[\"https://api.mock.example\"]}");
+        ok("{\"errcode\":0,\"invalid_requestdomain\":[\"https://h5.mock.example\"],\"no_icp_domain\":[]}");
+
+        Map<String, Object> result = service.syncAllAuthorizers();
+
+        assertThat(result).containsEntry("succeeded", 0).containsEntry("failed", 1);
+        List<Map<String, Object>> rows = (List<Map<String, Object>>) result.get("results");
+        assertThat(rows.get(0)).containsEntry("status", "FAILED");
+        assertThat(String.valueOf(rows.get(0).get("reason")))
+                .contains("https://h5.mock.example").contains("备案");
+    }
+
+    @Test
+    @DisplayName("个别小程序同步失败不影响其余，结果逐条给出原因")
+    @SuppressWarnings("unchecked")
+    void syncFailureIsIsolated() throws Exception {
+        when(authorizerMapper.selectList(any())).thenReturn(List.of(
+                authorizedApp(APPID, "失败的小程序"),
+                authorizedApp("wxauthorizer000002", "正常的小程序")));
+        ok(SERVER_PAYLOAD);
+        ok("{\"errcode\":48001,\"errmsg\":\"api unauthorized\"}");
+        ok("{\"errcode\":0,\"requestdomain\":[]}");
+        ok("{\"errcode\":0,\"errmsg\":\"ok\"}");
+
+        Map<String, Object> result = service.syncAllAuthorizers();
+
+        assertThat(result).containsEntry("total", 2).containsEntry("succeeded", 1).containsEntry("failed", 1);
+        List<Map<String, Object>> rows = (List<Map<String, Object>>) result.get("results");
+        assertThat(rows.get(0)).containsEntry("status", "FAILED");
+        assertThat(String.valueOf(rows.get(0).get("reason"))).contains("48001");
+        assertThat(rows.get(1)).containsEntry("status", "SYNCED");
+        assertThat(rows.get(1).get("added")).isEqualTo(
+                List.of("https://api.mock.example", "https://h5.mock.example"));
+    }
+
+    private static Authorizer authorizedApp(String appid, String nickName) {
+        Authorizer authorizer = new Authorizer();
+        authorizer.setAuthorizerAppid(appid);
+        authorizer.setNickName(nickName);
+        authorizer.setAuthState("AUTHORIZED");
+        return authorizer;
     }
 }

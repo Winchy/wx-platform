@@ -6,6 +6,7 @@ import java.util.Map;
 import lombok.RequiredArgsConstructor;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
+import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.PutMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
@@ -40,5 +41,11 @@ public class PlatformDomainController {
                                                    @RequestBody UpdateRequest request) {
         return ApiResponse.ok(domainService.update(kind, request.action(), request.domains(),
                 request.modifyPublishedTogether()));
+    }
+
+    /** 平台白名单不会自动出现在小程序的 request 合法域名里，这里按已发布清单补一次。 */
+    @PostMapping("/server/sync-authorizers")
+    public ApiResponse<Map<String, Object>> syncAuthorizers() {
+        return ApiResponse.ok(domainService.syncAllAuthorizers());
     }
 }

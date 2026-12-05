@@ -45,7 +45,7 @@ npm run build                    # vue-tsc --noEmit + vite build，产物 dist/
 cd platform-server && mvn -B test
 ```
 
-- 284 个用例不需要任何中间件：安全模式加解密闭环、MockWebServer 锁定的微信接口契约（路径/字段名/请求体/分帧方式）、
+- 292 个用例不需要任何中间件：安全模式加解密闭环、MockWebServer 锁定的微信接口契约（路径/字段名/请求体/分帧方式）、
   发布链路状态机（commit→提审→审核→发布/灰度/回退）、令牌链刷新与轮换回写、改密与登录令牌的版本作废、回调分发（含不带参数探测）、
   图片直链抓取失败分型、微信接口域名的优先级、Web 层参数绑定与错误码映射、
   阿里云短信签名（对官方签名器的黄金向量）与 SendSms 出站契约、验证码的冷却/限额/一次一废、手机号登录与绑定的每条分支、
@@ -359,7 +359,7 @@ SERVER_PORT=8081 PLATFORM_APP_SERVER_ENABLED=true \
 | 前缀 | 说明 |
 | --- | --- |
 | `/api/auth/*` | 登录、当前用户、改密、手机号绑定（`login`/`sms-code`/`login-sms` 免鉴权，其余都要令牌；`PUT /password` 成功即作废调用方自己那枚令牌；`POST /phone/sms-code`、`PUT /phone`、`DELETE /phone` 分别是绑定取码、绑定、解绑） |
-| `/api/platform/*` | 平台凭据、健康检查、ticket 列表、重新开启推送、`domains/{kind}`（`server`/`jump`，第三方平台账号自身的域名白名单） |
+| `/api/platform/*` | 平台凭据、健康检查、ticket 列表、重新开启推送、`domains/{kind}`（`server`/`jump`，第三方平台账号自身的域名白名单）、`domains/server/sync-authorizers`（把已发布服务器域名补进授权小程序的 `requestdomain`） |
 | `/api/authorizers/*` | 授权小程序列表/详情/刷新/同步/解除、授权会话（`GET /api/authorizers` 的筛选参数多一个 `tenantStatus`：`NONE`/`ACTIVATED`/`FAILED`，留空不过滤） |
 | `/api/authorizers/{appid}/activate` `…/admin-password` | 开通管理后台与重置首个管理员口令，两者都签名后转发给协会应用后端（契约见 §1-6 与 `application/server/README.md`）。body 分别是 `{adminUsername, adminPassword, code?}` 与 `{adminPassword, adminUsername?}`；**响应绝不回显口令**，初始密码只活在弹窗输入框里。失败按远端信封码再映射：401/403→502、400/404/409 原样、其余→502 |
 | `/api/authorizers/{appid}/…` | `code` `experience-qrcode` `pages` `code-info` `audit*` `publish` `gray-release*` `revert*` `release/*` |
@@ -416,6 +416,14 @@ SERVER_PORT=8081 PLATFORM_APP_SERVER_ENABLED=true \
   因此界面按差异只发对应清单，且无差异时不发请求。
 - 平台白名单默认只改**测试版**（与微信 `is_modify_published_together` 的缺省一致）；勾上「同时修改全网发布版」后
   删除或覆盖会立刻影响该平台下**所有已发布**的小程序，界面把这句后果显示在勾选框下方。
+- **白名单不会自动出现在小程序的 request 合法域名里**：它只规定「允许用哪些」，真正生效的是各小程序通过
+  `/wxa/modify_domain` 配置的 `requestdomain`。因此勾选「同时修改全网发布版」提交后，后端会读取新的 `published`
+  清单，把裸主机名转成 `https://host`，逐个已授权小程序读当前清单、只 `add` 缺失项（已存在不重复提交，避免白占每月
+  50 次额度），单个小程序失败不影响其余；结果随 PUT 响应的 `authorizerSync` 返回，也可以
+  `POST /api/platform/domains/server/sync-authorizers` 手动重试。
+- **发布/灰度前还要再补一次**：微信在代开发发布上线后会用平台配置覆盖小程序自配的服务器域名，平台域名没写进
+  `requestdomain` 时线上请求会全部失败，所以 `ReleaseService.publish` / `grayRelease` 先同步目标小程序，失败就中止发布；
+  这也是官方文档「在代替小程序发布代码之前，需要调用接口为小程序添加第三方平台自身的域名」的落点。
 - 审核驳回时微信除了 `reason` 还会给 `screenshot`：**竖线分隔的 media_id 列表**（仅 `status=1` 出现），内容要用
   `POST /cgi-bin/material/get_material`（`authorizer_access_token`，body 只有 `media_id`）逐个取回。图片素材**直接回二进制**、
   出错时才回 JSON，所以按 Content-Type 区分错误、再按文件头判断 MIME（素材接口不回 Content-Type），界面拿到的是 `data:` URL。
@@ -504,7 +512,7 @@ SERVER_PORT=8081 PLATFORM_APP_SERVER_ENABLED=true \
 ## 6. 测试
 
 ```bash
-mvn -B test          # 304 个用例：284 个无需中间件 + 20 个连本机 MySQL/Redis 的 E2E（详见 §1.2）
+mvn -B test          # 312 个用例：292 个无需中间件 + 20 个连本机 MySQL/Redis 的 E2E（详见 §1.2）
 ```
 
 | 测试类 | 锁住的东西 |
@@ -515,11 +523,11 @@ mvn -B test          # 304 个用例：284 个无需中间件 + 20 个连本机 
 | `WeChatCallbackDispatchTest` | 回调分发：ticket/授权/解除授权各落到哪一层，签名不过仍回 success，事件表留档字段 |
 | `ComponentTokenLifecycleTest` | component_access_token 生命周期：无 ticket 的 409、锁竞争、61023 判定 ticket 过期 |
 | `AuthorizerTokenRotationTest` | 令牌链：refresh_token 轮换必须回写、失效只重试一次、61023 判定授权失效 |
-| `ReleaseWorkflowTest` | 发布链路状态机：ext_json 组装、auditid 落库、AUDIT_PASS/GRAY/REVERTED 流转 |
+| `ReleaseWorkflowTest` | 发布链路状态机：ext_json 组装、auditid 落库、AUDIT_PASS/GRAY/REVERTED 流转；发布前先补平台服务器域名、同步失败中止发布 |
 | `ReleaseIcpStatusTest` | 备案 1024~1031 前置条件按位解码（基本信息/类目/认证），缺项一次性列全 |
 | `MiniProgramSettingMappingTest` | 微信下划线字段 ↔ 界面驼峰字段（域名六类、invalid/noIcp、certicates 拼写）；类目树（把 `categories_list.categories` 的扁平表按 `father` 组装成一级 → 二级、跳过 `id=0` 的无名根节点、带上 `sensitive_type` 与资质名称；响应里没有文档那个键时抛错并列出实际字段名）；已设置类目（`first/first_name/second/second_name/audit_status/audit_reason` 逐个映射，`category_limit` → `categoryLimit`）；multipart 出站带 Content-Length 而非 chunked；普通方式注册时改名本地拦下；小程序码代取（落库链接优先、非微信主机零请求直接拒、回传 data URL、非图片/空体/4xx/连接中断四类失败各有可读原因、ticket 过期自动刷新资料换新链接重试）；本地副本（有副本时零微信请求、取回后写库、`refresh=true` 覆盖副本、链接变了或超过 7 天才回源、回源失败退回报副本并带 `staleReason`） |
 | `MiniProgramPrivacySettingTest` | 隐私保护指引请求体（privacy_ver / setting_list / owner_setting） |
-| `PlatformDomainServiceTest` | 第三方平台域名白名单：`;` 拼接的裸主机名、两类接口字段名不同（`wxa_server_domain`/`wxa_jump_h5_domain`）、写后必须再 `get`、端口与空清单本地拦住 |
+| `PlatformDomainServiceTest` | 第三方平台域名白名单：`;` 拼接的裸主机名、两类接口字段名不同（`wxa_server_domain`/`wxa_jump_h5_domain`）、写后必须再 `get`、端口与空清单本地拦住；发布版清单自动补进各授权小程序的 `requestdomain`（`https://` 前缀、只补缺失、失败隔离）、无已发布域名时不调用小程序接口 |
 | `PlatformConfigSerializationTest` | 密钥不进 toString/日志/响应，PUT 的明文密钥能正常绑定 |
 | `PlatformConfigServiceTest` | 单行配置不自动补默认域名（否则 `WECHAT_API_BASE` 失效）、空串能清掉覆盖项、缺字段保持原值 |
 | `PlatformAuthPasswordTest` | 改密的每条分支与令牌版本作废（8 例）：改密必须重新哈希且 `pwd_ver` +1、原密码不符只回 403 且**一次 update 都不发**、弱长度/与原密码相同/空值三类在本地拦住并回原文案、没有登录上下文时不许改；签发的令牌里 `pv` 与库里一致才放行（含 `pwd_ver` 为 NULL 按 0 处理、账号被禁用回「已被禁用」） |

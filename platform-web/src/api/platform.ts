@@ -100,6 +100,34 @@ export interface PlatformDomains {
   limit: number
 }
 
+/**
+ * 平台白名单只是「允许用哪些域名」，不会自动出现在小程序的 request 合法域名里；
+ * 后端在「同步到全网发布版」后会把这些域名逐个小程序补进 requestdomain。
+ */
+export interface AuthorizerDomainSyncItem {
+  appid: string
+  nickName: string | null
+  /** SYNCED 本次补齐 / UP_TO_DATE 本来就齐全 / FAILED 失败 */
+  status: 'SYNCED' | 'UP_TO_DATE' | 'FAILED'
+  added: string[]
+  reason?: string | null
+}
+
+export interface AuthorizerDomainSyncResult {
+  /** 本次同步的已发布域名（带 https://） */
+  domains: string[]
+  total: number
+  succeeded: number
+  failed: number
+  results: AuthorizerDomainSyncItem[]
+  hint?: string
+}
+
+export interface PlatformDomainsUpdateResult extends PlatformDomains {
+  /** 仅在同时修改全网发布版时返回 */
+  authorizerSync?: AuthorizerDomainSyncResult
+}
+
 export interface PlatformDomainUpdateParams {
   action: 'add' | 'delete' | 'set'
   /** 裸主机名（不带 https:// 与路径）；add 传新增项，delete 传要删的项，set 传完整清单 */
@@ -120,8 +148,13 @@ export function getPlatformDomains(kind: PlatformDomainKind): Promise<PlatformDo
 export function updatePlatformDomains(
   kind: PlatformDomainKind,
   params: PlatformDomainUpdateParams
-): Promise<PlatformDomains> {
-  return put<PlatformDomains>(`/platform/domains/${kind}`, params)
+): Promise<PlatformDomainsUpdateResult> {
+  return put<PlatformDomainsUpdateResult>(`/platform/domains/${kind}`, params)
+}
+
+/** 手动兜底：把已发布的服务器域名补进所有已授权小程序的 requestdomain。 */
+export function syncPlatformDomainsToAuthorizers(): Promise<AuthorizerDomainSyncResult> {
+  return post<AuthorizerDomainSyncResult>('/platform/domains/server/sync-authorizers')
 }
 
 export function getPlatformDomainConfirmFile(): Promise<PlatformDomainConfirmFile> {
